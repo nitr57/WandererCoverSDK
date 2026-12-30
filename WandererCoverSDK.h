@@ -81,8 +81,8 @@ extern "C"
 	typedef struct _WC_COVER_CONFIG
 	{
 		unsigned int mask;		  /* Used by WCCoverSetConfig() to indicate which field wants to be set */
-		float openPositionAngle;  /* Open position angle in degrees */
-		float closePositionAngle; /* Close position angle in degrees */
+		float openPositionAngle;  /* Open position angle in degrees (100 - 300) */
+		float closePositionAngle; /* Close position angle in degrees (10 - 90) */
 		int brightness;			  /* Brightness level */
 		int heaterPower;		  /* Heater power level */
 		int asiairControl;		  /* ASIAIR control: 0 - off, others - on */
@@ -97,7 +97,9 @@ extern "C"
 	} WC_COVER_STATUS;
 
 	/* Device scanning and management */
-	/* ids must have room for WC_MAX_NUM entries; *number receives the count written */
+	/* ids must have room for WC_MAX_NUM entries; *number receives the count written.
+	 * The ids stay the same as long as the program runs, also if a device is
+	 * unplugged and found again on the same USB socket. */
 	WCAPI WC_ERROR_TYPE WCCoverScan(int *number, int *ids);
 	/* Probes only the given port (as returned by WCCoverGetPort, or a device
 	 * node such as /dev/ttyUSB0) instead of all CH340 ports, so no other device
@@ -118,7 +120,8 @@ extern "C"
 	/* Configuration */
 	WCAPI WC_ERROR_TYPE WCCoverGetConfig(int id, WC_COVER_CONFIG *config);
 	/* Fails with WC_ERROR_INVALID_STATE while the cover is moving or the device
-	 * is not opened. closePositionAngle must be below 300 degrees.
+	 * is not opened, and with WC_ERROR_INVALID_PARAMETER without sending anything
+	 * if a selected field is out of its range.
 	 * WCCoverGetConfig sets config->mask to 0; set the bits of the fields to
 	 * change before passing the struct to WCCoverSetConfig. */
 	WCAPI WC_ERROR_TYPE WCCoverSetConfig(int id, const WC_COVER_CONFIG *config);
@@ -128,8 +131,13 @@ extern "C"
 	WCAPI WC_ERROR_TYPE WCCoverGetVersion(int id, WC_VERSION *version);
 
 	/* Motion control
+	 * Return as soon as the command was sent. coverState is
+	 * WC_COVER_STATE_MOVING until the cover has arrived, or has stood still
+	 * elsewhere for about 5 s.
 	 * Calls on an opened device whose USB connection was lost return
-	 * WC_ERROR_COMMUNICATION until it is reopened (WCCoverOpen reconnects). */
+	 * WC_ERROR_COMMUNICATION until it is reopened (WCCoverOpen reconnects). If
+	 * WCCoverOpen fails, the device is closed: they return
+	 * WC_ERROR_INVALID_STATE from then on. */
 	WCAPI WC_ERROR_TYPE WCCoverOpenCover(int id);
 	WCAPI WC_ERROR_TYPE WCCoverCloseCover(int id);
 

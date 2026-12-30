@@ -29,6 +29,14 @@
 #include <ctype.h>
 #include <unistd.h>
 
+/* The whole line must be one number: sscanf() would read "20,5" as 20 */
+static bool ReadNumber(const char *input, float *value)
+{
+    char *end;
+    *value = strtof(input, &end);
+    return end != input && end[strspn(end, " \t\r\n")] == '\0';
+}
+
 void PrintMenu()
 {
 	printf("\n=== Wanderer Cover Control Menu ===\n");
@@ -339,14 +347,14 @@ int main(int argc, char *argv[])
 
 		case 8:
 		{
-			printf("Enter open position angle (0-359.9): ");
+			printf("Enter open position angle (100-300): ");
 			fflush(stdout);
 			if (fgets(input, sizeof(input), stdin) != NULL)
 			{
 				float angle;
-				if (sscanf(input, "%f", &angle) != 1 || angle < 0.0f || angle > 359.9f)
+				if (!ReadNumber(input, &angle) || angle < 100.0f || angle > 300.0f)
 				{
-					printf("[FAIL] Invalid angle (0-359.9)\n");
+					printf("[FAIL] Invalid angle (100-300)\n");
 					break;
 				}
 
@@ -369,14 +377,14 @@ int main(int argc, char *argv[])
 
 		case 9:
 		{
-			printf("Enter close position angle (0 - below 300): ");
+			printf("Enter close position angle (10-90): ");
 			fflush(stdout);
 			if (fgets(input, sizeof(input), stdin) != NULL)
 			{
 				float angle;
-				if (sscanf(input, "%f", &angle) != 1 || angle < 0.0f || angle >= 300.0f)
+				if (!ReadNumber(input, &angle) || angle < 10.0f || angle > 90.0f)
 				{
-					printf("[FAIL] Invalid angle (0 - below 300)\n");
+					printf("[FAIL] Invalid angle (10-90)\n");
 					break;
 				}
 

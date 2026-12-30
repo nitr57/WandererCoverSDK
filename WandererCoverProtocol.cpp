@@ -24,6 +24,7 @@
 
 #include "WandererCoverProtocol.h"
 #include "WandererCoverLogging.h"
+#include <cmath>
 #include <cstring>
 #include <cstdio>
 #include <memory>
@@ -55,18 +56,79 @@ namespace WandererCover
         return true;
     }
 
-    /* The device stops broadcasting status while it moves. A status message
-     * that was already on its way when a move was commanded must not clear
-     * the moving flag, so only messages arriving this long after the command
-     * count as "move finished". */
-    static const int kMovingGraceMs = 150;
+    /* How close to its target angle the cover counts as having arrived, the
+     * same tolerance WCCoverGetStatus uses for its open and closed states */
+    static const float kArrivedToleranceDeg = 1.0f;
 
-    /* Clear the moving flag if no status message arrived for this long after a
-     * move command, so it can't stay set forever (e.g. a message was lost). */
-    static const int kMaxMoveMs = 120000;
+    /* The device stops broadcasting status while it moves. A status message
+     * away from the target may therefore be one sent before the move started,
+     * or the first one after it: that can still be off the end and settle
+     * within about 3 s. Only a cover that has kept broadcasting for this long
+     * has really stopped there. */
+    static const int kStopConfirmMs = 5000;
+
+    /* A longer pause than this between two status messages means the cover was
+     * moving in between. A shorter move shows in the position. */
+    static const int kBroadcastGapMs = 5000;
+
+    /* A status message sent before the device processed a new set angle still
+     * has the old one. Ignore a different angle for this long. */
+    static const int kAngleConfirmMs = 3000;
+
+    /* Angles outside of this range, in degrees, are transmission errors, e.g. a
+     * lost decimal point */
+    static const float kMinAngle = -90.0f;
+    static const float kMaxAngle = 450.0f;
 
     /* Longest a blocked listener read can delay StopStatusListener */
     static const int kListenerSliceMs = 200;
+
+    /* True if a status message arriving now with the given position ends the
+     * current move. Caller holds stateMutex and has not updated lastStatusTime
+     * yet. */
+    static bool EndsMove(Device &device, float position, std::chrono::steady_clock::time_point now)
+    {
+        auto atTarget = [&device](float angle) { return std::fabs(angle - device.moveTargetAngle) <= kArrivedToleranceDeg; };
+
+        /* Two readings at the target are not a move, on whichever side of it */
+        bool moved = std::fabs(position - device.broadcastPosition) > kArrivedToleranceDeg &&
+                     !(atTarget(position) && atTarget(device.broadcastPosition));
+        if (device.lastStatusTime < device.movingSince ||
+            now - device.lastStatusTime > std::chrono::milliseconds(kBroadcastGapMs) || moved)
+        {
+            device.broadcastingSince = now;
+            device.broadcastPosition = position;
+        }
+
+        /* At the target the move is done, also if the cover was already there.
+         * Not if it interrupted another move, though: the cover may be about to
+         * leave this position with that first move. */
+        if (!device.moveInterruptedMove && atTarget(position))
+        {
+            return true;
+        }
+
+        return now - device.broadcastingSince >= std::chrono::milliseconds(kStopConfirmMs);
+    }
+
+    /* False for NaN, too */
+    static bool IsPlausibleAngle(float angle)
+    {
+        return angle >= kMinAngle && angle <= kMaxAngle;
+    }
+
+    /* Take over a set angle the device reports, unless the message is older
+     * than the angle sent last. Caller holds stateMutex. */
+    static void UpdateSetAngle(float &angle, std::chrono::steady_clock::time_point &setTime, float reported,
+                               std::chrono::steady_clock::time_point now)
+    {
+        bool confirmed = std::fabs(reported - angle) < 0.05f;
+        if (confirmed || now - setTime > std::chrono::milliseconds(kAngleConfirmMs))
+        {
+            angle = reported;
+            setTime = std::chrono::steady_clock::time_point();
+        }
+    }
 
     /* Message parsing helper functions */
     static void ParseStatusMessage(Device* device, const char *buffer)
@@ -122,12 +184,19 @@ namespace WandererCover
             return;
         }
 
+        if (!IsPlausibleAngle(closePosition) || !IsPlausibleAngle(openPosition) || !IsPlausibleAngle(currentPosition))
+        {
+            WC_DEBUG("ParseStatusMessage: Ignoring implausible angles in '%s'", buffer);
+            return;
+        }
+
         {
             std::lock_guard<std::mutex> lock(device->stateMutex);
+            auto now = std::chrono::steady_clock::now();
             device->modelType = std::string(model);
             device->firmwareVersion = firmware;
-            device->closePositionAngle = closePosition;
-            device->openPositionAngle = openPosition;
+            UpdateSetAngle(device->closePositionAngle, device->closeAngleSetTime, closePosition, now);
+            UpdateSetAngle(device->openPositionAngle, device->openAngleSetTime, openPosition, now);
             device->currentPositionAngle = currentPosition;
             device->brightness = brightness;
             device->asiairControl = asiairControl;
@@ -149,13 +218,11 @@ namespace WandererCover
                 break;
             }
 
-            /* Reset moving state, the device only sends data while not moving */
-            auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                 std::chrono::steady_clock::now() - device->movingSince).count();
-            if (elapsedMs > kMovingGraceMs)
+            if (device->isMoving && EndsMove(*device, currentPosition, now))
             {
                 device->isMoving = false;
             }
+            device->lastStatusTime = now;
         }
 
         {
@@ -163,6 +230,23 @@ namespace WandererCover
             device->handshakePending = false;
         }
         device->handshakeCV.notify_all();
+    }
+
+    /* True if a line without a cover status names another device: the other
+     * Wanderer products and the WandererBoxes start their status with their
+     * name, too. Such a port needs no further waiting. Only complete names
+     * count, anything else may be a garbled status of this device. */
+    static bool NamesOtherDevice(const char *line, int len)
+    {
+        for (const char *name : {"WandererTilter", "WandererRotator", "WandererEclipse", "WandererDewTerminator",
+                                 "ZXWBProV3A", "ZXWBPlusV3A", "UltimateV2A", "PlusV2A"})
+        {
+            if (memmem(line, len, name, strlen(name)))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     /* Background listener thread body for status messages */
@@ -203,6 +287,15 @@ namespace WandererCover
                 {
                     ParseStatusMessage(device, status);
                 }
+                else if (device->handshakePending && NamesOtherDevice(buffer, len))
+                {
+                    WC_DEBUG("StatusListener: Another device answers on this port");
+                    {
+                        std::lock_guard<std::mutex> lock(device->handshakeMutex);
+                        device->otherDevice = true;
+                    }
+                    device->handshakeCV.notify_all();
+                }
             }
             else if (ioError)
             {
@@ -213,11 +306,9 @@ namespace WandererCover
 
             {
                 std::lock_guard<std::mutex> lock(device->stateMutex);
-                if (device->isMoving &&
-                    std::chrono::steady_clock::now() - device->movingSince > std::chrono::milliseconds(kMaxMoveMs))
+                if (device->isMoving && std::chrono::steady_clock::now() > device->moveDeadline)
                 {
-                    WC_ERROR("StatusListener: No status from the device %d s after a move, assuming it stopped",
-                             kMaxMoveMs / 1000);
+                    WC_ERROR("StatusListener: The cover did not finish its move in time");
                     device->isMoving = false;
                 }
             }
@@ -246,6 +337,16 @@ namespace WandererCover
         {
         }
         device->statusListenerRunning = false;
+        try
+        {
+            /* A handshake waits in vain now. The lock makes sure that it is
+             * either waiting already or sees the flag. */
+            std::lock_guard<std::mutex> lock(device->handshakeMutex);
+        }
+        catch (...)
+        {
+        }
+        device->handshakeCV.notify_all();
         WC_DEBUG("StatusListener: exiting");
     }
 

@@ -35,8 +35,11 @@ make
 ### Run Tests
 
 ```bash
-./test_wanderer_cover
+ctest --output-on-failure
 ```
+
+These tests run against a simulated cover on a pseudo terminal and need no
+hardware. `./test_wanderer_cover` is an interactive program for a real cover.
 
 ## Usage
 
@@ -75,13 +78,17 @@ int main(void) {
 
     // Open the cover and wait until it has stopped moving
     WC_COVER_STATUS status;
-    if (WCCoverOpenCover(id) == WC_SUCCESS) {
+    WC_ERROR_TYPE result = WCCoverOpenCover(id);
+    if (result == WC_SUCCESS) {
         do {
             usleep(500000);
-            WCCoverGetStatus(id, &status);
-        } while (status.coverState == WC_COVER_STATE_MOVING);
-        printf("Cover at %.2f degrees (state %d)\n", status.currentPositionAngle, status.coverState);
+            result = WCCoverGetStatus(id, &status);     // status is only valid on WC_SUCCESS
+        } while (result == WC_SUCCESS && status.coverState == WC_COVER_STATE_MOVING);
     }
+    if (result == WC_SUCCESS)
+        printf("Cover at %.2f degrees (state %d)\n", status.currentPositionAngle, status.coverState);
+    else
+        printf("Failed to open the cover (error %d)\n", result);
 
     // Set brightness
     WC_COVER_CONFIG config;
@@ -105,15 +112,24 @@ Every function returns a `WC_ERROR_TYPE`: `WC_SUCCESS` (0) on success, otherwise
 
 - Calls that need an opened device return `WC_ERROR_INVALID_STATE` when it is not opened.
 - If the USB connection of an opened device is lost, calls return
-  `WC_ERROR_COMMUNICATION` until `WCCoverOpen` reconnects it.
+  `WC_ERROR_COMMUNICATION` until `WCCoverOpen` reconnects it. If `WCCoverOpen`
+  fails, the device counts as closed: calls return `WC_ERROR_INVALID_STATE` then.
+- If an opened cover that is not moving sends no status for 5 seconds (e.g. it
+  lost its power), `WCCoverGetStatus`, `WCCoverGetConfig`, `WCCoverSetConfig`,
+  `WCCoverOpenCover` and `WCCoverCloseCover` return `WC_ERROR_COMMUNICATION`
+  until it sends one again. If it loses its power while it moves, this starts
+  once the move should have been finished: after 15 seconds plus one second per
+  4 degrees between the open and close angles.
 - Numbers are exchanged with the device in a locale-independent way, so the SDK
   works in applications that use a decimal comma.
 
 - While a device is open, the SDK holds an advisory lock (`flock`) on
   `/tmp/ch34x-<port>.lock` (e.g. `/tmp/ch34x-ttyUSB0.lock`). Scans that find a
-  port busy skip it at once if this marker is held, and otherwise wait for it
-  (up to 6 s), assuming another scan is briefly probing it. Other SDKs for
-  CH34x-based devices can follow the same convention.
+  port busy skip it at once if this marker is held. Otherwise they wait for it:
+  up to 20 s while other scans probe it one after the other, but only 7 s if one
+  program keeps it without a marker (20 s, too, if the system has no inotify
+  instance left to watch the port with). Other SDKs for CH34x-based devices can
+  follow the same convention.
 
 ### Device Management
 
@@ -121,7 +137,9 @@ Every function returns a `WC_ERROR_TYPE`: `WC_SUCCESS` (0) on success, otherwise
 Scan for Wanderer Cover devices on CH340 USB serial ports. `ids` must hold
 `WC_MAX_NUM` entries; `number` receives the number of ids written. Devices
 already known keep their id across rescans; unplugged devices that are not
-opened are dropped. Ports that are not a cover get their previous settings back.
+opened are dropped, but get the same id again when they are found on the same USB
+socket. With several covers, an id therefore never changes to another USB socket.
+Ports that are not a cover get their previous settings back.
 Devices are registered under their `/dev/serial/by-path/...` link where there is
 one, so `WCCoverOpen` reconnects after the cover is unplugged and plugged back
 into the same socket, even if it comes back as a different `/dev/ttyUSBn`.
@@ -168,7 +186,10 @@ Firmware version and model name.
 
 #### `WCCoverOpenCover(int id)` / `WCCoverCloseCover(int id)`
 Move the cover to the configured open or close position. Returns as soon as the
-move has started; `coverState` is `WC_COVER_STATE_MOVING` until it has finished.
+command was sent; `coverState` is `WC_COVER_STATE_MOVING` until the cover has
+arrived at the set angle. If it stops elsewhere, or if the move was commanded
+while another one was running, the end of the move is reported once the cover
+has kept sending its status for about 5 seconds.
 
 ### Status and Configuration
 
@@ -188,14 +209,16 @@ Current configuration. Sets `config->mask` to 0.
 
 #### `WCCoverSetConfig(int id, const WC_COVER_CONFIG *config)`
 Apply the fields selected by `config->mask`. All selected fields are validated
-before anything is sent. Fails with `WC_ERROR_INVALID_STATE` while the cover is
-moving.
+before anything is sent; one out of its range gives `WC_ERROR_INVALID_PARAMETER`.
+Fails with `WC_ERROR_INVALID_STATE` while the cover is moving. Only select the
+fields to change: an angle read from the device can be out of range too, if it
+was set by another program.
 
 ```c
 typedef struct {
     unsigned int mask;           /* MASK_COVER_* bits of the fields to set */
-    float openPositionAngle;     /* Open position angle in degrees (0 - 359.9) */
-    float closePositionAngle;    /* Close position angle in degrees (0 - below 300) */
+    float openPositionAngle;     /* Open position angle in degrees (100 - 300) */
+    float closePositionAngle;    /* Close position angle in degrees (10 - 90) */
     int brightness;              /* Light brightness (1-255, 0 - off) */
     int heaterPower;             /* Heater power level (0-3) */
     int asiairControl;           /* ASIAIR control: 0 - off, others - on */
@@ -229,4 +252,4 @@ For issues, questions, or suggestions, please open an issue on the project repos
 
 ---
 
-**Version:** 1.5.0
+**Version:** 1.6.0

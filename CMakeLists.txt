@@ -23,7 +23,7 @@
 # ###############################################################################
 
 cmake_minimum_required(VERSION 3.22)
-project(WandererCoverSDK VERSION 1.5.0 DESCRIPTION "Wanderer Cover SDK for telescope control")
+project(WandererCoverSDK VERSION 1.6.0 DESCRIPTION "Wanderer Cover SDK for telescope control")
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -32,7 +32,7 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 	set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
-option(WANDERER_COVER_BUILD_TESTS "Build the interactive test program" ON)
+option(WANDERER_COVER_BUILD_TESTS "Build the test programs" ON)
 
 # std::thread needs pthreads linked explicitly on glibc < 2.34
 find_package(Threads REQUIRED)
@@ -67,6 +67,32 @@ if(WANDERER_COVER_BUILD_TESTS)
 	# Interactive test against real hardware
 	add_executable(test_wanderer_cover test_wanderer_cover.cpp)
 	target_link_libraries(test_wanderer_cover WandererCoverSDK)
+
+	# Automatic tests against a simulated cover on a pseudo terminal. Built from
+	# the SDK sources, since they register the simulated device internally.
+	enable_testing()
+	add_executable(test_simulated_cover
+		test_simulated_cover.cpp
+		WandererCoverSDK.cpp
+		WandererCoverLogging.cpp
+		WandererCoverSerialPort.cpp
+		WandererCoverDevice.cpp
+		WandererCoverProtocol.cpp)
+	target_include_directories(test_simulated_cover PRIVATE ${LIBUDEV_INCLUDE_DIRS})
+	target_link_libraries(test_simulated_cover PRIVATE Threads::Threads ${LIBUDEV_LIBRARIES})
+	target_compile_definitions(test_simulated_cover PRIVATE WANDERER_COVER_SDK_BUILD)
+	target_compile_options(test_simulated_cover PRIVATE -Wall -Wextra)
+	foreach(scenario
+			formats commands late_status settling stops_short already_there
+			reversed reversed_short reversed_jitter config_while_moving
+			disconnect_while_moving new_angle angle_limits implausible_status
+			power_loss power_loss_moving scan_while_opening ids ids_moved
+			port_scanned_by_others port_scanned_unwatched port_in_use
+			port_locked port_relinked port_relinked_locked marker_not_a_file
+			other_device)
+		add_test(NAME ${scenario} COMMAND test_simulated_cover ${scenario})
+		set_tests_properties(${scenario} PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
+	endforeach()
 endif()
 
 # Installation

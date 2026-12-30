@@ -50,6 +50,7 @@ namespace WandererCover
         std::shared_ptr<SerialPort> port;
         std::string portName;
         std::atomic<bool> isOpen{false};
+        int opening = 0; /* WCCoverOpen calls in progress - guarded by g_globalMutex */
 
         /* Device info and status, updated from the status messages the device
          * broadcasts - guarded by stateMutex */
@@ -63,6 +64,15 @@ namespace WandererCover
         int asiairControl = 0;
         bool isMoving = false;
         std::chrono::steady_clock::time_point movingSince; /* When isMoving was last set */
+        std::chrono::steady_clock::time_point silentMoveSince; /* First of the move commands sent since the last status message */
+        std::chrono::steady_clock::time_point moveDeadline; /* When the current move has to be done */
+        float moveTargetAngle = 0.0f; /* The set angle the current move goes to */
+        bool moveInterruptedMove = false; /* The current move was commanded while another one was running */
+        std::chrono::steady_clock::time_point broadcastingSince; /* Start of the current unbroken run of status messages from one position during a move */
+        float broadcastPosition = 0.0f; /* The position at broadcastingSince */
+        std::chrono::steady_clock::time_point lastStatusTime; /* When the last status message arrived */
+        std::chrono::steady_clock::time_point openAngleSetTime;  /* When openPositionAngle was sent to the device, */
+        std::chrono::steady_clock::time_point closeAngleSetTime; /* likewise closePositionAngle; reset once confirmed */
         std::mutex stateMutex;
 
         /* Serializes Open, Close and command writes on this device. Callers
@@ -74,6 +84,7 @@ namespace WandererCover
         std::mutex handshakeMutex;
         std::condition_variable handshakeCV;
         std::atomic<bool> handshakePending{false};
+        bool otherDevice = false; /* The port belongs to another kind of device - guarded by handshakeMutex */
 
         /* Listener thread state */
         std::atomic<bool> statusListenerRunning{false};

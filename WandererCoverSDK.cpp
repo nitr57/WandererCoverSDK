@@ -48,7 +48,7 @@
 #include <dirent.h>
 #include <libudev.h>
 
-#define SDK_VERSION "1.5.0"
+#define SDK_VERSION "1.6.0"
 
 /* Import internal implementation for use in public C API */
 using namespace WandererCover;
@@ -76,10 +76,55 @@ static std::shared_ptr<Device> FindDevice(int id)
     return it == g_devices.end() ? nullptr : it->second;
 }
 
+/* Finds a device and keeps scans from forgetting it while it is being opened */
+class OpeningDevice
+{
+public:
+    explicit OpeningDevice(int id)
+    {
+        std::lock_guard<std::mutex> lock(g_globalMutex);
+        auto it = g_devices.find(id);
+        if (it != g_devices.end())
+        {
+            device = it->second;
+            device->opening++;
+        }
+    }
+    ~OpeningDevice()
+    {
+        if (device)
+        {
+            std::lock_guard<std::mutex> lock(g_globalMutex);
+            device->opening--;
+        }
+    }
+    OpeningDevice(const OpeningDevice &) = delete;
+    OpeningDevice &operator=(const OpeningDevice &) = delete;
+
+    std::shared_ptr<Device> device; /* nullptr if there is no such id */
+};
+
 /* How long Scan and Open wait for the first status broadcast. On the sibling
  * Wanderer devices the first output after power-up arrives up to ~1.6s after
  * the port is opened. */
 static const int kHandshakeTimeoutMs = 2500;
+
+/* Set angles the cover accepts, in degrees (the limits INDI's driver uses too).
+ * Outside of them it could run against its end stop. */
+static const float kMinOpenAngle = 100.0f;
+static const float kMaxOpenAngle = 300.0f;
+static const float kMinCloseAngle = 10.0f;
+static const float kMaxCloseAngle = 90.0f;
+
+/* An open cover that is not moving keeps broadcasting its status. After this
+ * long without one it is not responding, e.g. because it has no power. */
+static const int kStatusTimeoutMs = 5000;
+
+/* Longest a move may take: a fixed margin plus its distance at half the speed
+ * of a slow cover (16 to 19 s from one end to the other were measured). A cover
+ * that takes longer has e.g. lost its power. */
+static const int kMoveMarginMs = 15000;
+static const float kMinSpeedDegPerMs = 4.0f / 1000.0f;
 
 /* True if the device was opened but its port has since been hung up, e.g.
  * because the USB cable was unplugged. Such a device must be reopened. */
@@ -88,23 +133,50 @@ static bool ConnectionLost(const std::shared_ptr<Device> &device)
     return device->isOpen && device->port && device->port->IsHungUp();
 }
 
+/* True if an open device should be sending its status but has stopped, e.g.
+ * because it lost its power while the USB port is still there. It counts as
+ * responding again with the next status message. Caller holds stateMutex. */
+static bool IsSilent(const Device &device)
+{
+    return device.isOpen && !device.isMoving &&
+           std::chrono::steady_clock::now() - device.lastStatusTime > std::chrono::milliseconds(kStatusTimeoutMs);
+}
+
+static bool NotResponding(const std::shared_ptr<Device> &device)
+{
+    std::lock_guard<std::mutex> lock(device->stateMutex);
+    return IsSilent(*device);
+}
+
+/* Must come before the listener is stopped: that ends a move, and the position
+ * from before the move would be taken for the current one. */
+static void MarkClosed(const std::shared_ptr<Device> &device)
+{
+    std::lock_guard<std::mutex> lock(device->stateMutex);
+    device->isOpen = false;
+}
+
 /* Arm the handshake before starting the status listener, so a broadcast the
  * listener parses right away is not missed */
 static void ArmHandshake(const std::shared_ptr<Device> &device)
 {
     std::lock_guard<std::mutex> lock(device->handshakeMutex);
     device->handshakePending = true;
+    device->otherDevice = false;
 }
 
-/* Wait until the listener has parsed a status broadcast */
+/* Wait until the listener has parsed a status broadcast. Returns early if the
+ * port turns out to belong to another device, so others can use it sooner. */
 static bool WaitForHandshake(const std::shared_ptr<Device> &device, int timeoutMs)
 {
     std::unique_lock<std::mutex> lock(device->handshakeMutex);
-    bool ok = device->handshakeCV.wait_for(lock, std::chrono::milliseconds(timeoutMs),
-                                           [&device]() { return !device->handshakePending; });
+    device->handshakeCV.wait_for(lock, std::chrono::milliseconds(timeoutMs),
+                                 [&device]() { return !device->handshakePending || device->otherDevice || !device->statusListenerRunning; });
+    bool ok = !device->handshakePending;
     if (!ok)
     {
-        WC_DEBUG("WaitForHandshake: Timeout waiting for a status broadcast (timeout=%dms)", timeoutMs);
+        WC_DEBUG("WaitForHandshake: %s", device->otherDevice ? "The port belongs to another device"
+                                                              : "Timeout waiting for a status broadcast");
         device->handshakePending = false;
     }
     return ok;
@@ -154,15 +226,36 @@ static std::string ByPathLink(struct udev_device *tty)
     return "";
 }
 
-/* Registers a newly found device under the smallest free id, so it never
- * collides with (and silently replaces) an already registered one. Caller
- * holds g_globalMutex. */
+/* The ids of all ports a cover was ever found on, by port name - guarded by
+ * g_globalMutex */
+static std::map<std::string, int> g_knownPorts;
+
+/* Registers a newly found device. It gets back the id its port had before, so
+ * that an id never ends up on another one of several covers. A new port gets
+ * the smallest id no other port has. Caller holds g_globalMutex. */
 static int RegisterDevice(const std::shared_ptr<Device> &device)
 {
-    int id = 0;
-    while (g_devices.find(id) != g_devices.end())
+    /* The only cover there ever was, plugged in elsewhere */
+    if (g_devices.empty() && g_knownPorts.size() == 1)
+    {
+        int id = g_knownPorts.begin()->second;
+        g_knownPorts.clear();
+        g_knownPorts[device->portName] = id;
+    }
+
+    auto known = g_knownPorts.find(device->portName);
+    int id = known != g_knownPorts.end() ? known->second : 0;
+    auto isTaken = [&](int candidate) {
+        if (g_devices.find(candidate) != g_devices.end())
+            return true;
+        return std::any_of(g_knownPorts.begin(), g_knownPorts.end(), [&](const std::pair<const std::string, int> &port) {
+            return port.second == candidate && port.first != device->portName;
+        });
+    };
+    while (isTaken(id))
         id++;
 
+    g_knownPorts[device->portName] = id;
     g_devices[id] = device;
     return id;
 }
@@ -183,12 +276,13 @@ try
 {
     auto port = std::make_shared<SerialPort>();
     
-    /* Allow up to ~6 seconds for competing SDK scans to release the port.
-     * Each competing scan holds a port for up to ~3s (handshake timeout).
+    /* Allow up to 20 seconds for competing SDK scans to release the port.
+     * Each competing scan holds a port for up to ~3s, some for 5.5s.
      * With multiple SDKs scanning simultaneously, worst case is several
      * sequential holds before we get a window. Workers run in parallel
-     * so this does not multiply scan duration across ports. */
-    port->SetRetryParams(120, 50);  /* 120 * 50ms = 6000ms total timeout, 50ms poll interval */
+     * so this does not multiply scan duration across ports. A port that is
+     * in use rather than being scanned is given up after 7 seconds. */
+    port->SetRetryParams(40, 500);
     
     if (!port->Open(task.portName.c_str()))
     {
@@ -383,15 +477,15 @@ try
     }
 
     /* Step 3: Forget registered devices whose port has disappeared (unless the
-     * caller still has them open), report the remaining ones under their
-     * existing id, and give newly found devices the smallest free id. */
+     * caller has them open or is opening them), report the remaining ones under
+     * their existing id, and register the newly found devices. */
     std::lock_guard<std::mutex> lock(g_globalMutex);
 
     for (auto it = g_devices.begin(); it != g_devices.end();)
     {
         bool present = std::find(candidatePorts.begin(), candidatePorts.end(),
                                  ResolvePort(it->second->portName)) != candidatePorts.end();
-        if (!present && !it->second->isOpen)
+        if (!present && !it->second->isOpen && it->second->opening == 0)
         {
             WC_DEBUG("Scan: Device id=%d on %s is gone, removing", it->first, it->second->portName.c_str());
             it = g_devices.erase(it);
@@ -540,7 +634,8 @@ try
 {
     WC_DEBUG("WCCoverOpen: Opening device id=%d", id);
 
-    auto device = FindDevice(id);
+    OpeningDevice openingDevice(id);
+    const auto &device = openingDevice.device;
     if (!device)
     {
         WC_ERROR("WCCoverOpen: Device id=%d not found", id);
@@ -549,11 +644,11 @@ try
 
     WC_DEBUG("WCCoverOpen: Found device, portName=%s", device->portName.c_str());
 
-    /* Per-device lock only: opening can wait up to ~10s for a busy port and
+    /* Per-device lock only: opening can wait up to ~20s for a busy port and
      * must not block calls on other devices. */
     std::lock_guard<std::mutex> io(device->ioMutex);
 
-    if (device->isOpen && !device->port->IsHungUp())
+    if (device->isOpen && !device->port->IsHungUp() && !NotResponding(device))
     {
         WC_DEBUG("WCCoverOpen: Device already open");
         return WC_SUCCESS;
@@ -561,12 +656,12 @@ try
 
     if (device->isOpen)
     {
-        /* The connection was lost (e.g. USB unplugged and plugged back in):
-         * drop the dead port and open it again */
-        WC_ERROR("WCCoverOpen: Connection to %s was lost, reopening", device->portName.c_str());
+        /* The connection was lost (e.g. USB unplugged and plugged back in) or
+         * the device has gone silent: drop the port and open it again */
+        WC_ERROR("WCCoverOpen: Connection to %s was lost or the device stopped responding, reopening", device->portName.c_str());
+        MarkClosed(device);
         StopStatusListener(device);
         device->port->Close();
-        device->isOpen = false;
     }
 
     /* Create a new SerialPort instance if needed */
@@ -577,10 +672,10 @@ try
     }
 
     /* Always update retry params before open - port may have been created during
-     * scan with scan-phase params (120*50ms=6s). Open needs a longer budget to
-     * outlast the full scan+open overlap window across all SDKs.
-     * 20 * 500ms = 10 seconds total wait, polling every 50ms. */
-    device->port->SetRetryParams(20, 500);
+     * scan with other params. Like a scan, Open has to outlast all other SDKs
+     * probing the port: 40 * 500ms = 20 seconds total wait, polling every 50ms,
+     * but only 7 seconds if the port is in use. */
+    device->port->SetRetryParams(40, 500);
 
     WC_DEBUG("WCCoverOpen: Attempting to open port %s", device->portName.c_str());
     if (!device->port->Open(device->portName.c_str()))
@@ -602,7 +697,10 @@ try
     if (!WaitForHandshake(device, kHandshakeTimeoutMs))
     {
         WC_ERROR("WCCoverOpen: Handshake failed");
+        /* The port may belong to another device by now: leave its settings as
+         * we found them */
         StopStatusListener(device);
+        device->port->RestoreOriginalSettings();
         device->port->Close();
         return WC_ERROR_COMMUNICATION;
     }
@@ -630,6 +728,8 @@ try
     {
         std::lock_guard<std::mutex> io(device->ioMutex);
 
+        MarkClosed(device);
+
         /* The listener reads in short slices, so this returns quickly */
         StopStatusListener(device);
 
@@ -637,8 +737,6 @@ try
         {
             device->port->Close();
         }
-
-        device->isOpen = false;
     }
 
     WC_INFO("[OK] Device closed");
@@ -660,12 +758,19 @@ try
         return WC_ERROR_INVALID_ID;
     }
 
-    if (ConnectionLost(device))
+    std::lock_guard<std::mutex> lock(device->stateMutex);
+
+    /* The values kept from before are not the current ones. Checked under the
+     * lock, since a move ends when the device is closed or unplugged. */
+    if (!device->isOpen)
+    {
+        return WC_ERROR_INVALID_STATE;
+    }
+
+    if (ConnectionLost(device) || IsSilent(*device))
     {
         return WC_ERROR_COMMUNICATION;
     }
-
-    std::lock_guard<std::mutex> lock(device->stateMutex);
     config->mask = 0; /* set the bits of the fields to change before passing it to SetConfig */
     config->openPositionAngle = device->openPositionAngle;
     config->closePositionAngle = device->closePositionAngle;
@@ -695,16 +800,13 @@ try
      * field can't leave the device with only part of the config applied.
      * (Written as !(in range) so NaN is rejected too.) */
     if ((config->mask & MASK_COVER_OPEN_POSITION) &&
-        !(config->openPositionAngle >= 0.0f && config->openPositionAngle <= 359.9f))
+        !(config->openPositionAngle >= kMinOpenAngle && config->openPositionAngle <= kMaxOpenAngle))
     {
         return WC_ERROR_INVALID_PARAMETER;
     }
 
-    /* Close position is sent as 10000 + x*100: from 300 degrees on that would
-     * be the open-position command (40000 + x*100). Checked on the rounded
-     * value that is actually sent (299.995 would round to 300.00). */
     if ((config->mask & MASK_COVER_CLOSE_POSITION) &&
-        !(config->closePositionAngle >= 0.0f && lroundf(config->closePositionAngle * 100.0f) <= 29999))
+        !(config->closePositionAngle >= kMinCloseAngle && config->closePositionAngle <= kMaxCloseAngle))
     {
         return WC_ERROR_INVALID_PARAMETER;
     }
@@ -745,6 +847,10 @@ try
         {
             return WC_ERROR_INVALID_STATE;
         }
+        if (IsSilent(*device))
+        {
+            return WC_ERROR_COMMUNICATION;
+        }
     }
 
     if (config->mask & MASK_COVER_OPEN_POSITION)
@@ -759,6 +865,7 @@ try
         }
         std::lock_guard<std::mutex> lock(device->stateMutex);
         device->openPositionAngle = config->openPositionAngle;
+        device->openAngleSetTime = std::chrono::steady_clock::now();
     }
 
     if (config->mask & MASK_COVER_CLOSE_POSITION)
@@ -773,6 +880,7 @@ try
         }
         std::lock_guard<std::mutex> lock(device->stateMutex);
         device->closePositionAngle = config->closePositionAngle;
+        device->closeAngleSetTime = std::chrono::steady_clock::now();
     }
 
     if (config->mask & MASK_COVER_BRIGHTNESS)
@@ -836,12 +944,19 @@ try
         return WC_ERROR_INVALID_ID;
     }
 
-    if (ConnectionLost(device))
+    std::lock_guard<std::mutex> lock(device->stateMutex);
+
+    /* The values kept from before are not the current ones. Checked under the
+     * lock, since a move ends when the device is closed or unplugged. */
+    if (!device->isOpen)
+    {
+        return WC_ERROR_INVALID_STATE;
+    }
+
+    if (ConnectionLost(device) || IsSilent(*device))
     {
         return WC_ERROR_COMMUNICATION;
     }
-
-    std::lock_guard<std::mutex> lock(device->stateMutex);
 
     /* Determine cover state based on current position. The open angle may be
      * below the close angle, so compare along the open direction. */
@@ -902,7 +1017,7 @@ try
 WC_API_CATCH
 
 /* Send an open (1001) or close (1000) command and mark the cover as moving */
-static WC_ERROR_TYPE MoveCover(int id, const char *command)
+static WC_ERROR_TYPE MoveCover(int id, bool open)
 {
     auto device = FindDevice(id);
     if (!device)
@@ -917,22 +1032,37 @@ static WC_ERROR_TYPE MoveCover(int id, const char *command)
         return WC_ERROR_INVALID_STATE;
     }
 
-    if (ConnectionLost(device))
+    /* A cover that has gone silent would not carry out the move */
+    if (ConnectionLost(device) || NotResponding(device))
     {
         return WC_ERROR_COMMUNICATION;
     }
 
-    if (!SendCommand(device, command))
+    /* The newline ends the command: without it the device could read it
+     * together with the next one ("1001" + "1000\n" as 10011000) */
+    if (!SendCommand(device, open ? "1001\n" : "1000\n"))
     {
         return WC_ERROR_COMMUNICATION;
     }
 
-    /* The listener ignores status messages arriving within a short grace
-     * period from now - they may have been sent before the device started
-     * moving. */
+    /* The listener clears isMoving once the status shows that the cover has
+     * arrived at the target or has stopped elsewhere */
     std::lock_guard<std::mutex> lock(device->stateMutex);
-    device->isMoving = true;
+    device->moveInterruptedMove = device->isMoving;
+    device->moveTargetAngle = open ? device->openPositionAngle : device->closePositionAngle;
     device->movingSince = std::chrono::steady_clock::now();
+
+    /* A cover that is moving finishes that first. Repeated commands don't
+     * extend the time while it sends nothing. */
+    if (!device->isMoving || device->lastStatusTime > device->silentMoveSince)
+    {
+        device->silentMoveSince = device->movingSince;
+    }
+    float distance = std::max(std::fabs(device->openPositionAngle - device->closePositionAngle),
+                              std::fabs(device->moveTargetAngle - device->currentPositionAngle));
+    device->moveDeadline = device->silentMoveSince +
+                           std::chrono::milliseconds(kMoveMarginMs + (int)((device->isMoving ? 2 : 1) * distance / kMinSpeedDegPerMs));
+    device->isMoving = true;
 
     return WC_SUCCESS;
 }
@@ -940,15 +1070,13 @@ static WC_ERROR_TYPE MoveCover(int id, const char *command)
 WCAPI WC_ERROR_TYPE WCCoverOpenCover(int id)
 try
 {
-    /* Command to open cover: 1001 */
-    return MoveCover(id, "1001");
+    return MoveCover(id, true);
 }
 WC_API_CATCH
 
 WCAPI WC_ERROR_TYPE WCCoverCloseCover(int id)
 try
 {
-    /* Command to close cover: 1000 */
-    return MoveCover(id, "1000");
+    return MoveCover(id, false);
 }
 WC_API_CATCH

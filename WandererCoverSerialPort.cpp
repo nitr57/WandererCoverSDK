@@ -36,13 +36,16 @@
 #include <cstdlib>
 #include <string>
 #include <sys/file.h>
+#include <sys/inotify.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #endif
 #include <cerrno>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <chrono>
+#include <memory>
 #include <thread>
 #include <algorithm>
 
@@ -78,11 +81,26 @@ namespace WandererCover
         return std::string("/tmp/ch34x-") + (name ? name + 1 : path) + ".lock";
     }
 
+    /* Open a marker file. /tmp is writable by everyone: accept regular files
+     * only, open() of e.g. a named pipe would wait forever. */
+    static int OpenInUseMarker(const std::string &path, int extraFlags = 0)
+    {
+        int lockFd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW | extraFlags, 0644);
+        struct stat st;
+        if (lockFd >= 0 && (fstat(lockFd, &st) != 0 || !S_ISREG(st.st_mode)))
+        {
+            close(lockFd);
+            lockFd = -1;
+            errno = EINVAL;
+        }
+        return lockFd;
+    }
+
     /* True if another process holds the port's in-use marker, i.e. the port is
      * open for use rather than just being probed by a scan */
     static bool IsMarkedInUse(const char *portName)
     {
-        int lockFd = open(InUseMarkerPath(portName).c_str(), O_RDONLY | O_CLOEXEC);
+        int lockFd = OpenInUseMarker(InUseMarkerPath(portName));
         if (lockFd < 0)
         {
             return false;
@@ -91,6 +109,124 @@ namespace WandererCover
         close(lockFd);
         return held;
     }
+
+    /* A scan holds a port for 1.5 to 3.5 s, that of some SDKs (LensControl
+     * before 1.1.0, Gemini, OCAL) for 5.5 s. If a busy port is not released for
+     * this long, it is in use. */
+    static const int kMaxProbeHoldMs = 7000;
+
+    /* Reports when a program releases a port, i.e. closes a writable descriptor
+     * of it. Neither a refused open() nor PortLockTest counts as a release. */
+    class PortWatch
+    {
+    public:
+        explicit PortWatch(const char *portName)
+        {
+            struct stat st;
+            if (stat(portName, &st) != 0)
+            {
+                return;
+            }
+            device = st.st_dev;
+            inode = st.st_ino;
+            fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+            if (fd >= 0 && inotify_add_watch(fd, portName, IN_CLOSE_WRITE) < 0)
+            {
+                close(fd);
+                fd = -1;
+            }
+        }
+        ~PortWatch()
+        {
+            if (fd >= 0)
+                close(fd);
+        }
+        PortWatch(const PortWatch &) = delete;
+        PortWatch &operator=(const PortWatch &) = delete;
+
+        /* False if the watch could not be set up (no inotify instance free, no
+         * permission yet), or if the name leads to another device by now, as a
+         * /dev/serial/by-path link does after replugging */
+        bool IsWatching(const char *portName) const
+        {
+            struct stat st;
+            return fd >= 0 && stat(portName, &st) == 0 && st.st_dev == device && st.st_ino == inode;
+        }
+
+        /* True if the port was released since the last call */
+        bool WasReleased()
+        {
+            char events[1024];
+            bool released = false;
+            while (fd >= 0 && read(fd, events, sizeof(events)) > 0)
+            {
+                released = true;
+            }
+            return released;
+        }
+
+    private:
+        int fd = -1;
+        dev_t device = 0;
+        ino_t inode = 0;
+    };
+
+    /* Tests the lock (flock) another program holds on a port that can be
+     * opened. Uses a read-only descriptor for it: opening and closing the port
+     * for writing would look like a release to other waiting scans. */
+    class PortLockTest
+    {
+    public:
+        PortLockTest() {}
+        ~PortLockTest() { Stop(); }
+        PortLockTest(const PortLockTest &) = delete;
+        PortLockTest &operator=(const PortLockTest &) = delete;
+
+        /* True if the port is locked. If it is not, or can't be opened, open()
+         * and flock() tell what is the matter. The descriptor is kept until
+         * Stop(): closing it before the port is opened could reset the device. */
+        bool IsLocked(const char *portName)
+        {
+            if (fd >= 0 && !IsCurrent(portName))
+            {
+                Stop();
+            }
+            if (fd < 0)
+            {
+                fd = open(portName, O_RDONLY | O_NOCTTY | O_CLOEXEC | O_NONBLOCK);
+            }
+            if (fd < 0)
+            {
+                return false;
+            }
+            if (flock(fd, LOCK_EX | LOCK_NB) != 0)
+            {
+                return errno == EWOULDBLOCK;
+            }
+            flock(fd, LOCK_UN);
+            return false;
+        }
+
+        void Stop()
+        {
+            if (fd >= 0)
+                close(fd);
+            fd = -1;
+        }
+
+    private:
+        /* False if the device is gone, or the name leads to another one by now */
+        bool IsCurrent(const char *portName) const
+        {
+            struct stat named, opened;
+            struct pollfd pfd = {fd, 0, 0};
+            return stat(portName, &named) == 0 && fstat(fd, &opened) == 0 &&
+                   named.st_dev == opened.st_dev && named.st_ino == opened.st_ino &&
+                   poll(&pfd, 1, 0) == 0;
+        }
+
+        int fd = -1;
+    };
 #endif
 
     bool SerialPort::Open(const char *portName)
@@ -161,7 +297,10 @@ namespace WandererCover
         /* Try to open with polling retry logic for busy ports.
          * There is no kernel mechanism to wait for TIOCEXCL release, so we
          * poll at a short fixed interval until the port becomes available or
-         * we exceed the total timeout budget.
+         * we exceed the total timeout budget. With several SDKs scanning at
+         * once the port is probed by one after the other, which can take long:
+         * keep waiting as long as it changes hands, but give up early if one
+         * program just keeps it.
          *
          * O_NONBLOCK: without it, open() waits for carrier detect forever if a
          * previous user left CLOCAL cleared on the tty. It is removed again once
@@ -169,24 +308,41 @@ namespace WandererCover
         int open_fd = -1;
         int attempt = 0;
         int totalWaitMs = 0;
-        int totalTimeoutMs = retryDelayMs * maxRetries; /* Total timeout budget in ms */
+        int lastReleaseMs = 0; /* When the port was last released by anyone, as far as known */
+        PortLockTest lockTest;
+        std::unique_ptr<PortWatch> watch; /* Only for a busy port: a user has few inotify instances (often 128) */
+        const int totalTimeoutMs = retryDelayMs * maxRetries; /* Total timeout budget in ms */
         const int pollIntervalMs = 50; /* Poll every 50ms */
+        const auto start = std::chrono::steady_clock::now();
 
         while (open_fd < 0 && totalWaitMs < totalTimeoutMs)
         {
-            open_fd = open(portName, O_RDWR | O_NOCTTY | O_CLOEXEC | O_NONBLOCK);
-            WC_DEBUG("SerialPort::Open: Attempt %d, open() returned fd=%d, elapsed=%dms",
-                     attempt + 1, open_fd, totalWaitMs);
-
-            /* Also honour advisory locks, as taken e.g. by pyserial's
-             * exclusive mode, so a port in use by another program is treated
-             * as busy rather than probed. */
-            if (open_fd >= 0 && flock(open_fd, LOCK_EX | LOCK_NB) != 0)
+            if (lockTest.IsLocked(portName))
             {
-                int lockErrno = errno;
-                close(open_fd);
-                open_fd = -1;
-                errno = lockErrno == EWOULDBLOCK ? EBUSY : lockErrno;
+                errno = EBUSY;
+            }
+            else
+            {
+                open_fd = open(portName, O_RDWR | O_NOCTTY | O_CLOEXEC | O_NONBLOCK);
+                WC_DEBUG("SerialPort::Open: Attempt %d, open() returned fd=%d, elapsed=%dms",
+                         attempt + 1, open_fd, totalWaitMs);
+
+                /* Also honour advisory locks, as taken e.g. by pyserial's
+                 * exclusive mode, so a port in use by another program is treated
+                 * as busy rather than probed. */
+                if (open_fd >= 0 && flock(open_fd, LOCK_EX | LOCK_NB) != 0)
+                {
+                    int lockErrno = errno;
+                    close(open_fd);
+                    open_fd = -1;
+                    errno = lockErrno == EWOULDBLOCK ? EBUSY : lockErrno;
+                }
+
+                /* Not needed any more, or not to be kept: a port stays exclusive
+                 * after a crash of its user for as long as anyone has it open */
+                int openErrno = errno;
+                lockTest.Stop();
+                errno = openErrno;
             }
 
             if (open_fd < 0)
@@ -217,8 +373,26 @@ namespace WandererCover
                 {
                     WC_DEBUG("SerialPort::Open: Port busy (errno=%d), polling in %dms (elapsed=%dms, timeout=%dms)...",
                             last_errno, pollIntervalMs, totalWaitMs, totalTimeoutMs);
+                    if (!watch || !watch->IsWatching(portName))
+                    {
+                        /* Without a working watch this happens in every round:
+                         * releases go unnoticed then, so wait the full time */
+                        watch.reset(new PortWatch(portName));
+                        lastReleaseMs = totalWaitMs;
+                    }
                     std::this_thread::sleep_for(std::chrono::milliseconds(pollIntervalMs));
-                    totalWaitMs += pollIntervalMs;
+                    totalWaitMs = (int)std::chrono::duration_cast<std::chrono::milliseconds>(
+                                      std::chrono::steady_clock::now() - start).count();
+                    if (watch->WasReleased())
+                    {
+                        lastReleaseMs = totalWaitMs;
+                    }
+                    else if (last_errno == EBUSY && totalWaitMs - lastReleaseMs >= kMaxProbeHoldMs)
+                    {
+                        WC_DEBUG("SerialPort::Open: %s was not released for %dms, in use by another program",
+                                 portName, totalWaitMs - lastReleaseMs);
+                        return false;
+                    }
                     attempt++;
                 }
                 else
@@ -252,6 +426,7 @@ namespace WandererCover
         if (tcgetattr(open_fd, &tty) != 0)
         {
             WC_ERROR("SerialPort::Open: tcgetattr failed (errno=%d)", errno);
+            ioctl(open_fd, TIOCNXCL);
             close(open_fd);
             fd = -1;
             return false;
@@ -333,6 +508,7 @@ namespace WandererCover
         if (tcsetattr((int)fd, TCSANOW, &tty) != 0)
         {
             WC_ERROR("SerialPort::Open: tcsetattr failed (errno=%d)", errno);
+            ioctl((int)fd, TIOCNXCL);
             close((int)fd);
             fd = -1;
             return false;
@@ -402,13 +578,27 @@ namespace WandererCover
 
         /* Readable by everyone: other users' scans only need to test the lock */
         std::string path = InUseMarkerPath(portName);
-        int lockFd = open(path.c_str(), O_RDONLY | O_CREAT | O_CLOEXEC, 0644);
+        /* Create it only if it is missing: with fs.protected_regular set, the
+         * kernel refuses O_CREAT on another user's file in /tmp */
+        int lockFd = OpenInUseMarker(path);
+        if (lockFd < 0 && errno == ENOENT)
+        {
+            lockFd = OpenInUseMarker(path, O_CREAT);
+        }
         if (lockFd < 0)
         {
-            WC_DEBUG("SerialPort::MarkInUse: cannot create %s (errno=%d)", path.c_str(), errno);
+            WC_DEBUG("SerialPort::MarkInUse: cannot open %s (errno=%d)", path.c_str(), errno);
             return;
         }
-        if (flock(lockFd, LOCK_EX | LOCK_NB) != 0)
+
+        /* A scan testing the marker right now holds it for a moment */
+        int locked = flock(lockFd, LOCK_EX | LOCK_NB);
+        for (int i = 0; i < 10 && locked != 0 && (errno == EWOULDBLOCK || errno == EINTR); i++)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            locked = flock(lockFd, LOCK_EX | LOCK_NB);
+        }
+        if (locked != 0)
         {
             WC_DEBUG("SerialPort::MarkInUse: %s already locked (errno=%d)", path.c_str(), errno);
             close(lockFd);

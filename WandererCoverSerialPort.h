@@ -67,8 +67,11 @@ namespace WandererCover
          * Open a serial port device.
          * 
          * Polls every 50ms while the port is busy (e.g. another tool is scanning
-         * it), for up to maxRetries * retryDelayMs in total. Permission errors are
-         * only retried briefly, in case udev has not applied its rules yet.
+         * it), for up to maxRetries * retryDelayMs in total. Gives up earlier if
+         * nobody releases the port for 7 s: it is then in use rather than
+         * being scanned. (Not if the system has no inotify instance left to
+         * watch the port with.) Permission errors are only retried briefly, in case udev
+         * has not applied its rules yet.
          * 
          * @param portName Device path (e.g., "/dev/ttyUSB0" or "COM3")
          * @return true if successfully opened and configured
