@@ -31,6 +31,7 @@
 #include <mutex>
 #ifndef _WIN32
 #include <termios.h>
+struct udev_device;
 #endif
 
 /* ============================================================================
@@ -41,6 +42,11 @@
 
 namespace WandererCover
 {
+#ifndef _WIN32
+    bool IsCh340(struct udev_device *tty);
+    bool IsCh340Port(const char *path);
+#endif
+
     class SerialPort
     {
     private:

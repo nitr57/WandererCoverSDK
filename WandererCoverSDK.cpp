@@ -48,7 +48,7 @@
 #include <dirent.h>
 #include <libudev.h>
 
-#define SDK_VERSION "1.6.0"
+#define SDK_VERSION "1.6.1"
 
 /* Import internal implementation for use in public C API */
 using namespace WandererCover;
@@ -190,22 +190,6 @@ static std::string ResolvePort(const std::string &port)
 {
     char resolved[PATH_MAX];
     return realpath(port.c_str(), resolved) ? std::string(resolved) : port;
-}
-
-/* True if the tty belongs to a CH340 USB-serial chip (1a86:7523), the one
- * the cover uses */
-static bool IsCh340(struct udev_device *tty)
-{
-    struct udev_device *parent = udev_device_get_parent_with_subsystem_devtype(
-        tty, "usb", "usb_device");
-    if (!parent)
-    {
-        return false;
-    }
-
-    const char *vid = udev_device_get_sysattr_value(parent, "idVendor");
-    const char *pid = udev_device_get_sysattr_value(parent, "idProduct");
-    return vid && pid && strcmp(vid, "1a86") == 0 && strcmp(pid, "7523") == 0;
 }
 
 /* The tty's /dev/serial/by-path/... link, which names the USB socket and so
@@ -538,6 +522,10 @@ try
         return WC_ERROR_COMMUNICATION;
     }
 
+    /* A cached by-path link can now point at another USB adapter. */
+    if (!IsCh340Port(resolved))
+        return WC_ERROR_COMMUNICATION;
+
     {
         std::lock_guard<std::mutex> lock(g_globalMutex);
         for (const auto &pair : g_devices)
@@ -548,24 +536,6 @@ try
                 return WC_SUCCESS;
             }
         }
-    }
-
-    /* A by-path link names a USB socket, not a device: if something else is
-     * plugged in there now, leave it alone */
-    std::unique_ptr<struct udev, decltype(&udev_unref)> udev(udev_new(), &udev_unref);
-    if (!udev)
-    {
-        return WC_ERROR_COMMUNICATION;
-    }
-
-    const char *name = strrchr(resolved, '/');
-    std::unique_ptr<struct udev_device, decltype(&udev_device_unref)> tty(
-        udev_device_new_from_subsystem_sysname(udev.get(), "tty", name ? name + 1 : resolved),
-        &udev_device_unref);
-    if (!tty || !IsCh340(tty.get()))
-    {
-        WC_DEBUG("WCCoverScanPort: %s is not a CH340 port", resolved);
-        return WC_ERROR_COMMUNICATION;
     }
 
     /* Keep the name as given: a by-path link then follows the cover to

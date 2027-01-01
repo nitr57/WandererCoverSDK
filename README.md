@@ -172,7 +172,10 @@ WCCoverGetPort(id, savedPort);   /* remember for next time */
 ```
 
 #### `WCCoverOpen(int id)` / `WCCoverClose(int id)`
-Open or close the connection to a scanned device.
+Open or close the connection to a scanned device. If a different USB adapter
+now occupies the socket, Open and ScanPort return `WC_ERROR_COMMUNICATION`
+without sending a command. Both check for a CH340 (1a86:7523). The handshake
+still needs to distinguish a cover from other devices using the same chip.
 
 ### Device Information
 
@@ -252,4 +255,4 @@ For issues, questions, or suggestions, please open an issue on the project repos
 
 ---
 
-**Version:** 1.6.0
+**Version:** 1.6.1

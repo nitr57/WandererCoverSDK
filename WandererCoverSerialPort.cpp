@@ -39,6 +39,7 @@
 #include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <libudev.h>
 #endif
 #include <cerrno>
 #include <cctype>
@@ -70,6 +71,42 @@ namespace WandererCover
 #endif
 
 #ifndef _WIN32
+    /* True if the tty belongs to a CH340 USB-serial chip (1a86:7523), the one
+     * the cover uses */
+    bool IsCh340(struct udev_device *tty)
+    {
+        struct udev_device *parent = udev_device_get_parent_with_subsystem_devtype(
+            tty, "usb", "usb_device");
+        if (!parent)
+        {
+            return false;
+        }
+
+        const char *vid = udev_device_get_sysattr_value(parent, "idVendor");
+        const char *pid = udev_device_get_sysattr_value(parent, "idProduct");
+        return vid && pid && strcmp(vid, "1a86") == 0 && strcmp(pid, "7523") == 0;
+    }
+
+    static bool IsCh340Device(const struct stat &info)
+    {
+        if (!S_ISCHR(info.st_mode))
+            return false;
+
+        std::unique_ptr<struct udev, decltype(&udev_unref)> udev(udev_new(), &udev_unref);
+        if (!udev)
+            return false;
+
+        std::unique_ptr<struct udev_device, decltype(&udev_device_unref)> tty(
+            udev_device_new_from_devnum(udev.get(), 'c', info.st_rdev), &udev_device_unref);
+        return tty && IsCh340(tty.get());
+    }
+
+    bool IsCh340Port(const char *path)
+    {
+        struct stat info{};
+        return stat(path, &info) == 0 && IsCh340Device(info);
+    }
+
     /* Path of the in-use marker for a port: /tmp/ch34x-<port name>.lock, named
      * after the real device node so a symlink (/dev/serial/by-id/...) maps to
      * the same marker */
@@ -294,6 +331,10 @@ namespace WandererCover
 
         WC_DEBUG("SerialPort::Open: Opened %s (handle=%p)", device.c_str(), h);
 #else
+        /* The socket may have been reused since the last scan. */
+        if (!IsCh340Port(portName))
+            return false;
+
         /* Try to open with polling retry logic for busy ports.
          * There is no kernel mechanism to wait for TIOCEXCL release, so we
          * poll at a short fixed interval until the port becomes available or
@@ -408,6 +449,15 @@ namespace WandererCover
         {
             WC_ERROR("SerialPort::Open: Failed to open port %s after waiting %dms (timeout=%dms)",
                      portName, totalWaitMs, totalTimeoutMs);
+            return false;
+        }
+
+        /* A by-path link may have changed while we waited. Check the
+         * actual descriptor before changing the tty settings or writing. */
+        struct stat info{};
+        if (fstat(open_fd, &info) != 0 || !IsCh340Device(info))
+        {
+            close(open_fd);
             return false;
         }
 

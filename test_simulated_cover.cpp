@@ -113,6 +113,8 @@ static void SleepMs(int ms)
 
 /* Replaces libudev, so that a scan sees the simulated covers only and never
  * touches real devices */
+/* A non-CH340 device plugged into a socket that used to hold a cover. */
+static dev_t g_otherDevice = 0;
 static std::mutex g_portsMutex;
 static std::vector<std::string> g_ports;       /* Device nodes of the plugged in CH340 devices */
 static std::atomic<int> g_enumerationMs{0};    /* A scan goes on this long after it has listed the ports */
@@ -170,6 +172,10 @@ extern "C"
     }
     struct udev_list_entry *udev_list_entry_get_next(struct udev_list_entry *entry) { return entry->next; }
     const char *udev_list_entry_get_name(struct udev_list_entry *entry) { return entry->name.c_str(); }
+    struct udev_device *udev_device_new_from_devnum(struct udev *, char, dev_t number)
+    {
+        return new udev_device{number == g_otherDevice ? "other" : "cover"};
+    }
     struct udev_device *udev_device_new_from_syspath(struct udev *, const char *path) { return new udev_device{path}; }
     struct udev_device *udev_device_new_from_subsystem_sysname(struct udev *, const char *, const char *) { return nullptr; }
     struct udev_device *udev_device_unref(struct udev_device *device)
@@ -181,8 +187,10 @@ extern "C"
     {
         return device;
     }
-    const char *udev_device_get_sysattr_value(struct udev_device *, const char *name)
+    const char *udev_device_get_sysattr_value(struct udev_device *device, const char *name)
     {
+        if (device->node == "other")
+            return "0403";
         return strcmp(name, "idVendor") == 0 ? "1a86" : "7523";
     }
     const char *udev_device_get_devnode(struct udev_device *device) { return device->node.c_str(); }
@@ -195,6 +203,7 @@ class SimulatedCover
 {
 public:
     /* Set these before the command they are meant for */
+    std::atomic<int> bytesReceived{0}; /* Includes the empty wake-up command */
     std::atomic<int> startDelayMs{0};   /* Keeps broadcasting the old position this long after a move command */
     std::atomic<int> moveMs{1000};      /* Duration of a move */
     std::atomic<float> stopAt{-1.0f};   /* Stop a move at this angle instead of the target */
@@ -303,6 +312,7 @@ private:
         char c;
         while (read(m_master, &c, 1) == 1)
         {
+            bytesReceived++;
             if (c != '\n')
             {
                 m_input += c;
@@ -995,6 +1005,43 @@ private:
     std::string m_directory;
 };
 
+/* A cached by-path link may now name another USB adapter. Even if it
+ * answers like a cover, neither probe nor configure it. */
+static void TestPortReplaced()
+{
+    SimulatedCover before, other;
+    LinkedPort port(before.PortName(), other.PortName());
+    int id = SimulatedCover::Register(port.Link());
+    CHECK(WCCoverOpen(id) == WC_SUCCESS);
+    CHECK(WCCoverClose(id) == WC_SUCCESS);
+
+    struct stat info{};
+    CHECK(stat(other.PortName().c_str(), &info) == 0);
+    g_otherDevice = info.st_rdev;
+    port.Relink();
+
+    int found = -1;
+    CHECK(WCCoverScanPort(port.Link().c_str(), &found) == WC_ERROR_COMMUNICATION);
+    CHECK(WCCoverOpen(id) == WC_ERROR_COMMUNICATION);
+    CHECK(other.bytesReceived == 0);
+    WCCoverClose(id);
+
+    /* Even a link switched while Open waits on the original port must
+     * not get the wake-up command. */
+    LinkedPort busy(before.PortName(), other.PortName());
+    int busyId = SimulatedCover::Register(busy.Link());
+    int fd = HoldPort(before.PortName());
+    std::thread swap([&] {
+        SleepMs(250);
+        busy.Relink();
+    });
+    CHECK(WCCoverOpen(busyId) == WC_ERROR_COMMUNICATION);
+    swap.join();
+    ReleasePort(fd);
+    CHECK(other.bytesReceived == 0);
+    WCCoverClose(busyId);
+}
+
 /* The port's name leads to another device while the SDK waits, as a by-path
  * link may do after replugging */
 static void TestPortRelinked()
@@ -1138,6 +1185,7 @@ int main(int argc, char *argv[])
         {"port_scanned_unwatched", TestPortScannedUnwatched},
         {"port_in_use", TestPortInUse},
         {"port_locked", TestPortLocked},
+        {"port_replaced", TestPortReplaced},
         {"port_relinked", TestPortRelinked},
         {"port_relinked_locked", TestPortRelinkedLocked},
         {"marker_not_a_file", TestMarkerNotAFile},

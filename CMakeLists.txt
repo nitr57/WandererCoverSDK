@@ -23,7 +23,7 @@
 # ###############################################################################
 
 cmake_minimum_required(VERSION 3.22)
-project(WandererCoverSDK VERSION 1.6.0 DESCRIPTION "Wanderer Cover SDK for telescope control")
+project(WandererCoverSDK VERSION 1.6.1 DESCRIPTION "Wanderer Cover SDK for telescope control")
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -88,7 +88,7 @@ if(WANDERER_COVER_BUILD_TESTS)
 			disconnect_while_moving new_angle angle_limits implausible_status
 			power_loss power_loss_moving scan_while_opening ids ids_moved
 			port_scanned_by_others port_scanned_unwatched port_in_use
-			port_locked port_relinked port_relinked_locked marker_not_a_file
+			port_locked port_replaced port_relinked port_relinked_locked marker_not_a_file
 			other_device)
 		add_test(NAME ${scenario} COMMAND test_simulated_cover ${scenario})
 		set_tests_properties(${scenario} PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
